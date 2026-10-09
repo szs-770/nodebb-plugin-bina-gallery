@@ -79,9 +79,29 @@ async function getSettings() {
 	};
 }
 
+/* --------------------------------------------------------------- widget */
+
+// "Gallery Stats" widget (home page footer, next to Forum Stats)
+const statsWidget = require('./lib/stats-widget');
+
+plugin.defineWidgets = widgets => statsWidget.define(widgets, nodebbApp);
+
+plugin.renderStatsWidget = async (widget) => {
+	try {
+		const { cid } = await getSettings();
+		return await statsWidget.render(widget, cid);
+	} catch (err) {
+		winston.error(`${LOG} stats widget: ${err.stack}`);
+		return null;
+	}
+};
+
 /* --------------------------------------------------------------- setup */
 
-plugin.init = async ({ router, middleware }) => {
+let nodebbApp;
+
+plugin.init = async ({ app, router, middleware }) => {
+	nodebbApp = app;
 	routeHelpers.setupPageRoute(router, '/gallery', renderGallery);
 	routeHelpers.setupPageRoute(router, '/gallery/:tid', renderCreation);
 	// A creation's forum topic opens its gallery page. Plugin routes run before core's, and anything

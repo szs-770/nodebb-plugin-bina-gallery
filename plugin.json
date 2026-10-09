@@ -111,6 +111,14 @@
     {
       "hook": "filter:sockets.sendNewPostToUid",
       "method": "onSendNewPostToUid"
+    },
+    {
+      "hook": "filter:widgets.getWidgets",
+      "method": "defineWidgets"
+    },
+    {
+      "hook": "filter:widget.render:bina-gallery-stats",
+      "method": "renderStatsWidget"
     }
   ],
   "templates": "templates",
