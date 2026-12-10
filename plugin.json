@@ -62,7 +62,7 @@
     },
     {
       "hook": "action:topic.purge",
-      "method": "onTopicRemoved"
+      "method": "onTopicPurge"
     },
     {
       "hook": "action:topic.move",

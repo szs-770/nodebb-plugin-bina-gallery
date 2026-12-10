@@ -7,7 +7,7 @@
 			<span><i class="fa-regular fa-image"></i> {creationCount} יצירות</span>
 			<span><i class="fa-solid fa-heart"></i> {hearts} לבבות</span>
 			{{{ if canPost }}}
-			<a class="btn btn-sm btn-primary" href="{config.relative_path}/gallery"><i class="fa-solid fa-plus"></i> שתפו יצירה</a>
+			<button type="button" class="btn btn-sm btn-primary bg-share" data-cid="{cid}" data-will-queue="{willQueue}" data-last-usage="{lastUsage}" data-challenge="{activeChallengeTitle}"><i class="fa-solid fa-plus"></i> שתפו יצירה</button>
 			{{{ end }}}
 		</div>
 	</div>

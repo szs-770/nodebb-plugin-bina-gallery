@@ -83,6 +83,8 @@ async function getSettings() {
 
 // "Gallery Stats" widget (home page footer, next to Forum Stats)
 const statsWidget = require('./lib/stats-widget');
+const reactions = require('./lib/reactions');
+const challenge = require('./lib/challenge');
 
 plugin.defineWidgets = widgets => statsWidget.define(widgets, nodebbApp);
 
@@ -133,24 +135,32 @@ plugin.init = async ({ app, router, middleware }) => {
 
 	routeHelpers.setupAdminPageRoute(router, '/admin/plugins/bina-gallery', async (req, res) => {
 		const settings = await getSettings();
-		const cats = await categories.getAllCategoryFields(['cid', 'name', 'disabled', 'link']);
-		const groupExists = settings.approvedGroup ? await groups.exists(settings.approvedGroup) : false;
+		const [cats, groupExists, currentChallenge, challengeHistory] = await Promise.all([
+			categories.getAllCategoryFields(['cid', 'name', 'disabled', 'link']),
+			settings.approvedGroup ? groups.exists(settings.approvedGroup) : false,
+			challenge.getCurrent(),
+			challenge.getHistory(10),
+		]);
 		res.render('admin/plugins/bina-gallery', {
 			title: 'גלריית יצירות',
 			categories: cats.filter(c => c && !c.link && !c.disabled)
 				.map(c => ({ cid: c.cid, name: c.name, selected: c.cid === settings.cid })),
 			groupExists,
 			groupSlug: groupExists ? await groups.getGroupField(settings.approvedGroup, 'slug') : '',
+			challenge: currentChallenge,
+			hasChallenge: !!currentChallenge,
+			challengeHistory,
+			hasChallengeHistory: challengeHistory.length > 0,
 		});
 	});
 };
 
 plugin.addRoutes = async ({ router, middleware, helpers }) => {
-	// Details of one creation for the lightbox (the prompt can be long, so it is loaded on demand)
+	// Details of one creation for the lightbox (the prompt and reactions are loaded on demand)
 	routeHelpers.setupApiRoute(router, 'get', '/bina-gallery/items/:tid', [], async (req, res) => {
 		const tid = parseInt(req.params.tid, 10);
 		const { cid } = await getSettings();
-		const topic = tid > 0 ? await topics.getTopicFields(tid, ['tid', 'cid', 'deleted', 'bgTool', 'bgStyles', 'bgPrompt']) : null;
+		const topic = tid > 0 ? await topics.getTopicFields(tid, ['tid', 'cid', 'deleted', 'bgTool', 'bgStyles', 'bgPrompt', 'bgChallengeTitle']) : null;
 		if (!topic || !topic.tid || parseInt(topic.cid, 10) !== cid || topic.deleted ||
 			!await privileges.topics.can('topics:read', tid, req.uid)) {
 			return helpers.formatApiResponse(404, res);
@@ -160,7 +170,66 @@ plugin.addRoutes = async ({ router, middleware, helpers }) => {
 			tool: topic.bgTool || '',
 			styles: parseStyles(topic.bgStyles),
 			prompt: topic.bgPrompt || '',
+			challengeTitle: topic.bgChallengeTitle || '',
+			reactions: await reactions.getForCreation(tid, req.uid),
 		});
+	});
+
+	// Toggle an emoji reaction on a creation (logged-in non-banned users with read access)
+	routeHelpers.setupApiRoute(router, 'post', '/bina-gallery/items/:tid/react', [middleware.ensureLoggedIn], async (req, res) => {
+		const tid = parseInt(req.params.tid, 10);
+		const key = String((req.body && req.body.key) || '').trim();
+		if (!(tid > 0) || !reactions.isValidKey(key)) {
+			return helpers.formatApiResponse(400, res, new Error('בקשה לא תקינה.'));
+		}
+		const { cid } = await getSettings();
+		const [topic, canRead, banned] = await Promise.all([
+			topics.getTopicFields(tid, ['tid', 'cid', 'deleted']),
+			privileges.topics.can('topics:read', tid, req.uid),
+			user.bans.isBanned(req.uid),
+		]);
+		if (banned) {
+			return helpers.formatApiResponse(403, res, new Error('[[error:user-banned]]'));
+		}
+		if (!topic || !topic.tid || parseInt(topic.cid, 10) !== cid || topic.deleted || !canRead) {
+			return helpers.formatApiResponse(404, res);
+		}
+		const list = await reactions.toggle(tid, key, req.uid);
+		helpers.formatApiResponse(200, res, { tid, reactions: list });
+	});
+
+	// Admin: create or update the weekly challenge
+	routeHelpers.setupApiRoute(router, 'post', '/bina-gallery/challenge', [middleware.ensureLoggedIn], async (req, res) => {
+		if (!await user.isAdministrator(req.uid)) {
+			return helpers.formatApiResponse(403, res, new Error('[[error:no-privileges]]'));
+		}
+		try {
+			const body = req.body || {};
+			const saved = await challenge.saveCurrent({
+				title: body.title,
+				description: body.description,
+				endsAt: body.endsAt,
+				status: body.status,
+				newChallenge: body.newChallenge === true || body.newChallenge === 'true',
+			});
+			helpers.formatApiResponse(200, res, { challenge: saved });
+		} catch (err) {
+			helpers.formatApiResponse(400, res, err);
+		}
+	});
+
+	// Admin: end the active challenge and crown the top-voted creation
+	routeHelpers.setupApiRoute(router, 'post', '/bina-gallery/challenge/end', [middleware.ensureLoggedIn], async (req, res) => {
+		if (!await user.isAdministrator(req.uid)) {
+			return helpers.formatApiResponse(403, res, new Error('[[error:no-privileges]]'));
+		}
+		try {
+			const { cid } = await getSettings();
+			const result = await challenge.endAndPickWinner(cid);
+			helpers.formatApiResponse(200, res, result);
+		} catch (err) {
+			helpers.formatApiResponse(400, res, err);
+		}
 	});
 
 	routeHelpers.setupApiRoute(router, 'post', '/bina-gallery/rebuild', [middleware.ensureLoggedIn], async (req, res) => {
@@ -365,6 +434,21 @@ plugin.onTopicRemoved = async (hookData) => {
 	}
 };
 
+plugin.onTopicPurge = async (hookData) => {
+	await plugin.onTopicRemoved(hookData);
+	try {
+		const { topic } = hookData || {};
+		if (topic && topic.tid) {
+			await reactions.deleteForCreation(topic.tid);
+			if (topic.bgChallengeId) {
+				await challenge.unregisterEntry(topic.tid, topic.bgChallengeId);
+			}
+		}
+	} catch (err) {
+		winston.error(`${LOG} ${err.stack}`);
+	}
+};
+
 plugin.onTopicMove = async ({ tid, fromCid, toCid }) => {
 	try {
 		const { cid } = await getSettings();
@@ -413,6 +497,7 @@ const LABELS = {
 	'הפרומפט': 'prompt',
 	'אישור שימוש': 'usage',
 	'שימוש': 'usage',
+	'אתגר שבועי': 'challenge',
 };
 
 // Usage permission the creator chose for the picture (topic 333). The post holds the Hebrew text;
@@ -441,7 +526,7 @@ const LABEL_RE = new RegExp(`\\*\\*\\s*(${Object.keys(LABELS).map(l => l.replace
 const FENCED_RE = /^[ \t]*\n?[ \t]*(`{3,}|~{3,})[^\n]*\n([\s\S]*?)\n?[ \t]*\1[ \t]*(?:\n|$)/;
 
 function parseCreation(content) {
-	const out = { tool: '', styles: [], prompt: '', usage: '' };
+	const out = { tool: '', styles: [], prompt: '', usage: '', challenge: '' };
 	if (typeof content !== 'string') {
 		return out;
 	}
@@ -477,6 +562,8 @@ function parseCreation(content) {
 				.slice(0, MAX_TOOL);
 		} else if (mark.key === 'usage') {
 			out.usage = usageKey(value);
+		} else if (mark.key === 'challenge') {
+			out.challenge = value.split('\n')[0].trim().slice(0, 120);
 		} else if (mark.key === 'styles') {
 			out.styles = value.split('\n')[0].split(/[,،]/)
 				.map(st => st.trim().slice(0, MAX_STYLE))
@@ -495,7 +582,7 @@ function parseCreation(content) {
 
 async function syncFields(tid) {
 	const { cid } = await getSettings();
-	const topic = await topics.getTopicFields(tid, ['cid', 'mainPid']);
+	const topic = await topics.getTopicFields(tid, ['cid', 'mainPid', 'timestamp', 'bgChallengeId']);
 	if (!cid || !topic || parseInt(topic.cid, 10) !== cid || !topic.mainPid) {
 		return;
 	}
@@ -506,6 +593,23 @@ async function syncFields(tid) {
 	(fields.styles.length ? (set.bgStyles = JSON.stringify(fields.styles)) : remove.push('bgStyles'));
 	(fields.prompt ? (set.bgPrompt = fields.prompt) : remove.push('bgPrompt'));
 	(fields.usage ? (set.bgUsage = fields.usage) : remove.push('bgUsage'));
+	if (fields.challenge) {
+		const info = await challenge.registerEntry(tid, fields.challenge, topic.timestamp);
+		if (info && info.title) {
+			set.bgChallengeTitle = info.title;
+			if (info.id) {
+				set.bgChallengeId = info.id;
+			}
+		}
+		if (topic.bgChallengeId && info && info.id && topic.bgChallengeId !== info.id) {
+			await challenge.unregisterEntry(tid, topic.bgChallengeId);
+		}
+	} else {
+		if (topic.bgChallengeId) {
+			await challenge.unregisterEntry(tid, topic.bgChallengeId);
+		}
+		remove.push('bgChallengeId', 'bgChallengeTitle');
+	}
 	if (Object.keys(set).length) {
 		await db.setObject(`topic:${tid}`, set);
 	}
@@ -717,19 +821,35 @@ async function getLeaderboard() {
 	})).filter(r => r.user && r.user.uid && !r.user.banned);
 }
 
-// Creator score on the profile (shown by public/profile.js when the user has creations)
+// Creator score on the profile (shown by public/profile.js when the user has creations),
+// and keep gallery topics/posts out of the regular forum topic/post counters so the numbers
+// match the filtered "Topics" and "Posts" tabs (filterAccountLists).
 plugin.addProfileData = async (hookData) => {
 	try {
 		const uid = hookData.userData && hookData.userData.uid;
 		if (uid) {
-			const [score, creations] = await Promise.all([
+			const { cid } = await getSettings();
+			const [score, creations, galTopics, galPosts, canReadGal] = await Promise.all([
 				db.sortedSetScore(SCORES_KEY, uid),
 				db.sortedSetScore(CREATIONS_KEY, uid),
+				cid ? db.sortedSetCard(`cid:${cid}:uid:${uid}:tids`) : 0,
+				cid ? db.sortedSetCard(`cid:${cid}:uid:${uid}:pids`) : 0,
+				cid ? privileges.categories.can('topics:read', cid, hookData.callerUID) : false,
 			]);
 			hookData.userData.binaGallery = {
 				score: parseInt(score, 10) || 0,
 				creations: parseInt(creations, 10) || 0,
 			};
+			const subTopics = parseInt(galTopics, 10) || 0;
+			const subPosts = parseInt(galPosts, 10) || 0;
+			if (canReadGal && hookData.userData.counts) {
+				hookData.userData.counts.topics = Math.max(0, (parseInt(hookData.userData.counts.topics, 10) || 0) - subTopics);
+				hookData.userData.counts.posts = Math.max(0, (parseInt(hookData.userData.counts.posts, 10) || 0) - subPosts);
+			}
+			if (cid) {
+				hookData.userData.topiccount = Math.max(0, (parseInt(hookData.userData.topiccount, 10) || 0) - subTopics);
+				hookData.userData.postcount = Math.max(0, (parseInt(hookData.userData.postcount, 10) || 0) - subPosts);
+			}
 		}
 	} catch (err) {
 		winston.error(`${LOG} ${err.stack}`);
@@ -962,7 +1082,15 @@ async function getReplyCounts(list) {
 	return pidLists.map(pids => pids.filter(pid => !deleted.has(String(pid))).length);
 }
 
+const USAGE_META = {
+	none: { icon: 'fa-lock', text: 'שימוש רק באישור היוצר' },
+	personal: { icon: 'fa-user-check', text: 'מותר לשימוש אישי' },
+	commercial: { icon: 'fa-circle-check', text: 'מותר לשימוש אישי ומסחרי' },
+};
+
 function toItem(t, voteStatus, idx) {
+	const usage = USAGE[t.bgUsage] ? t.bgUsage : '';
+	const usageInfo = usage ? USAGE_META[usage] : null;
 	return {
 		tid: t.tid,
 		slug: t.slug,
@@ -977,7 +1105,9 @@ function toItem(t, voteStatus, idx) {
 		tool: validator.escape(String(t.bgTool || '')),
 		styles: parseStyles(t.bgStyles).map(st => validator.escape(st)).join(', '),
 		hasPrompt: !!t.bgPrompt,
-		usage: USAGE[t.bgUsage] ? t.bgUsage : '',
+		usage,
+		usageIcon: usageInfo ? usageInfo.icon : '',
+		usageText: usageInfo ? usageInfo.text : '',
 		timestampISO: t.timestampISO,
 		user: {
 			uid: t.user.uid,
@@ -991,7 +1121,23 @@ function toItem(t, voteStatus, idx) {
 	};
 }
 
+// The 1400px WebP of a picture when it already exists (made for the item page and the banner), for the
+// lightbox, which loaded the original (up to 5 MB). Nothing is created here; '' means "use the original".
+async function getLarge(url) {
+	const info = thumbInfo(url, FEATURED_WIDTH);
+	if (!info) {
+		return '';
+	}
+	try {
+		await fs.promises.access(info.target);
+		return info.url;
+	} catch (e) {
+		return '';
+	}
+}
+
 async function toItems(list, uid, width = GRID_WIDTH, start = 0) {
+	const larges = await Promise.all(list.map(t => getLarge(t.thumbs[0].url)));
 	const [voteStatus, thumbs, replies] = await Promise.all([
 		uid > 0 ? posts.getVoteStatusByPostIDs(list.map(t => t.mainPid), uid) : null,
 		Promise.all(list.map(t => getThumb(t.thumbs[0].url, width, t.tid))),
@@ -1002,6 +1148,7 @@ async function toItems(list, uid, width = GRID_WIDTH, start = 0) {
 		...toItem(t, voteStatus, i),
 		replies: replies[i],
 		thumb: thumbs[i],
+		large: larges[i],
 		w: sizes[i] ? sizes[i].w : 0,
 		h: sizes[i] ? sizes[i].h : 0,
 		index: start + i,
@@ -1012,12 +1159,33 @@ async function toItems(list, uid, width = GRID_WIDTH, start = 0) {
 
 // Tools are free text ("נייט קפה (מכוונן עדין)", "נייט קפה · SDXL 1.0"), so they are grouped by
 // their first part: the text before " · ", "(", ":", "+", "," or a period.
+// The same tool is written in many ways ("גימני", "Gemini / ננו בננה", "neno banna 2.1", "gpt",
+// "ChatGPT / GPT Image"), which split the tool filter into several entries (22.10.2026). Known
+// spellings (lower case, the part before " · ", "(", ":" ...) are mapped to one name.
+const TOOL_ALIASES = new Map([
+	['גימני', 'Gemini / ננו בננה'], ['ג\'מיני', 'Gemini / ננו בננה'], ['ג׳מיני', 'Gemini / ננו בננה'],
+	['gemini', 'Gemini / ננו בננה'], ['gemini / ננו בננה', 'Gemini / ננו בננה'],
+	['ננו בננה', 'Gemini / ננו בננה'], ['nano banana', 'Gemini / ננו בננה'], ['nano banana pro', 'Gemini / ננו בננה'],
+	['neno banna', 'Gemini / ננו בננה'], ['neno banna 2.1', 'Gemini / ננו בננה'],
+	['נייט קפה', 'נייט קפה'], ['nightcafe', 'נייט קפה'], ['night cafe', 'נייט קפה'],
+	['gpt', 'ChatGPT / GPT Image'], ['chatgpt', 'ChatGPT / GPT Image'], ['gpt image', 'ChatGPT / GPT Image'],
+	['chatgpt / gpt image', 'ChatGPT / GPT Image'],
+	['לאונארדו', 'Leonardo'], ['leonardo', 'Leonardo'],
+	['seedream', 'Seedream'], ['seedrream', 'Seedream'], ['seedream 4.0', 'Seedream'], ['seedrream 4.0', 'Seedream'],
+]);
+
+function toolPart(tool) {
+	return String(tool || '').split(/\s·\s|[(:+,]|\.\s|\.$/)[0].replace(/\s+/g, ' ').trim();
+}
+
 function toolKey(tool) {
-	return String(tool || '').split(/\s·\s|[(:+,]|\.\s|\.$/)[0].replace(/\s+/g, ' ').trim().toLowerCase();
+	const part = toolPart(tool).toLowerCase();
+	return TOOL_ALIASES.has(part) ? TOOL_ALIASES.get(part).toLowerCase() : part;
 }
 
 function toolLabel(tool) {
-	return String(tool || '').split(/\s·\s|[(:+,]|\.\s|\.$/)[0].replace(/\s+/g, ' ').trim();
+	const part = toolPart(tool);
+	return TOOL_ALIASES.get(part.toLowerCase()) || part;
 }
 
 // "נייט קפה Virtual Utopia XL" belongs to "נייט קפה" when that name is used on its own too
@@ -1097,11 +1265,16 @@ async function renderGallery(req, res, next) {
 		return next();
 	}
 	const loggedIn = req.uid > 0;
-	const sort = SORTS.some(s => s.key === req.query.sort && (!s.loggedIn || loggedIn)) ? req.query.sort : 'new';
+	const currentChallenge = await challenge.getCurrent();
+	const hasVisibleChallenge = !!(currentChallenge && currentChallenge.isVisible);
+	const availableSorts = hasVisibleChallenge ?
+		[SORTS[0], { key: 'challenge', label: 'אתגר השבוע', icon: 'fa-trophy' }, ...SORTS.slice(1)] :
+		SORTS;
+	const sort = availableSorts.some(s => s.key === req.query.sort && (!s.loggedIn || loggedIn)) ? req.query.sort : 'new';
 	const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
 	const filters = readFilters(req.query);
 	const fq = filterQuery(filters);
-	const sortsData = SORTS.filter(s => !s.loggedIn || loggedIn).map((s) => {
+	const sortsData = availableSorts.filter(s => !s.loggedIn || loggedIn).map((s) => {
 		// the sorts keep the current filters (the leaderboard has none)
 		const params = new URLSearchParams(s.key === 'creators' ? '' : fq);
 		if (s.key !== 'new') {
@@ -1116,6 +1289,8 @@ async function renderGallery(req, res, next) {
 			url: `/gallery${qs ? `?${qs}` : ''}`,
 		};
 	});
+	const activeChallengeTitle = currentChallenge && currentChallenge.accepting ?
+		validator.escape(currentChallenge.title) : '';
 
 	if (sort === 'creators') {
 		const [leaders, canPost, category] = await Promise.all([
@@ -1138,12 +1313,16 @@ async function renderGallery(req, res, next) {
 			willQueue: canPost && req.uid > 0 ? await needsApproval(req.uid, settings) : false,
 			lastUsage: canPost && req.uid > 0 && USAGE[await user.getUserField(req.uid, 'binaGalleryUsage')] ?
 				await user.getUserField(req.uid, 'binaGalleryUsage') : '',
+			activeChallengeTitle,
 			loggedIn: req.uid > 0,
 		});
 	}
 
+	const isChallengeView = sort === 'challenge' && hasVisibleChallenge;
 	const [sorted, everything, canPost, category] = await Promise.all([
-		getGalleryItems(req.uid, settings.cid, sort),
+		isChallengeView ?
+			challenge.getEntryTopics(currentChallenge.id, settings.cid, req.uid) :
+			getGalleryItems(req.uid, settings.cid, sort),
 		sort === 'new' ? null : getGalleryItems(req.uid, settings.cid, 'new'),
 		privileges.categories.can('topics:create', settings.cid, req.uid),
 		categories.getCategoryFields(settings.cid, ['cid', 'name', 'slug']),
@@ -1152,7 +1331,13 @@ async function renderGallery(req, res, next) {
 	const list = applyFilters(sorted, filters, groups);
 	const facets = getFacets(everything || sorted, filters, groups);
 	const start = (page - 1) * PAGE_SIZE;
-	const items = await toItems(list.slice(start, start + PAGE_SIZE), req.uid, GRID_WIDTH, start);
+	let items = await toItems(list.slice(start, start + PAGE_SIZE), req.uid, GRID_WIDTH, start);
+	if (isChallengeView && !hasFilters(filters)) {
+		items = items.map(it => ({
+			...it,
+			challengeMedal: it.index < 3 && it.votes > 0 ? ['🥇', '🥈', '🥉'][it.index] : '',
+		}));
+	}
 
 	// "Creation of the day" – most liked creation from the last 24 hours, on the first page only
 	let featured = null;
@@ -1160,6 +1345,16 @@ async function renderGallery(req, res, next) {
 		const day = await getGalleryItems(req.uid, settings.cid, 'day');
 		if (day.length) {
 			[featured] = await toItems(day.slice(0, 1), req.uid, FEATURED_WIDTH);
+		}
+	}
+
+	// Winner preview for an ended challenge
+	let challengeWinner = null;
+	if (hasVisibleChallenge && currentChallenge.isEnded && currentChallenge.winnerTid) {
+		const [winTopic] = await topics.getTopicsByTids([currentChallenge.winnerTid], req.uid);
+		if (winTopic && !winTopic.deleted && winTopic.thumbs && winTopic.thumbs.length &&
+			await privileges.topics.can('topics:read', winTopic.tid, req.uid)) {
+			[challengeWinner] = await toItems([winTopic], req.uid, GRID_WIDTH);
 		}
 	}
 
@@ -1174,15 +1369,24 @@ async function renderGallery(req, res, next) {
 	];
 
 	res.render('gallery', {
-		title: 'גלריית יצירות',
-		breadcrumbs: [{ text: 'גלריית יצירות' }],
+		title: isChallengeView ? 'אתגר השבוע | גלריית יצירות' : 'גלריית יצירות',
+		breadcrumbs: isChallengeView ?
+			[{ text: 'גלריית יצירות', url: '/gallery' }, { text: 'אתגר השבוע' }] :
+			[{ text: 'גלריית יצירות' }],
 		sort,
 		sorts: sortsData,
 		creatorsView: false,
+		challengeView: isChallengeView,
+		challenge: hasVisibleChallenge ? currentChallenge : null,
+		hasChallenge: hasVisibleChallenge && (page === 1 || isChallengeView),
+		challengeWinner,
+		hasChallengeWinner: !!challengeWinner,
+		activeChallengeTitle,
 		items,
 		featured,
 		hasFeatured: !!featured,
 		empty: !items.length,
+		emptyChallenge: !items.length && isChallengeView && !hasFilters(filters),
 		emptyFollowing: !items.length && sort === 'following' && !hasFilters(filters),
 		emptyFiltered: !items.length && hasFilters(filters),
 		total: list.length,
@@ -1227,10 +1431,20 @@ async function getComments(tid, uid) {
 		return [];
 	}
 	const list = await posts.getPostSummaryByPids(pids, uid, { stripTags: false });
-	return list.filter(p => p && !p.deleted).map(p => ({
+	const visible = list.filter(p => p && !p.deleted);
+	if (!visible.length) {
+		return [];
+	}
+	const [editedFields, editStates] = await Promise.all([
+		posts.getPostsFields(visible.map(p => p.pid), ['edited']),
+		uid > 0 ? Promise.all(visible.map(p => privileges.posts.canEdit(p.pid, uid))) : [],
+	]);
+	return visible.map((p, i) => ({
 		pid: p.pid,
 		content: p.content,
 		timestampISO: p.timestampISO,
+		edited: !!(editedFields[i] && parseInt(editedFields[i].edited, 10) > 0),
+		canEdit: !!(editStates[i] && editStates[i].flag),
 		user: {
 			uid: p.user.uid,
 			username: p.user.username,
@@ -1267,7 +1481,7 @@ async function renderCreation(req, res, next) {
 
 	const authorUid = parseInt(topic.uid, 10);
 	const [
-		[item], comments, canReply, editState, isFollowing, score, creations, list, otherTids,
+		[item], comments, canReply, editState, isFollowing, score, creations, list, otherTids, itemReactions, currentChallenge,
 	] = await Promise.all([
 		toItems([topic], req.uid, FEATURED_WIDTH),
 		getComments(tid, req.uid),
@@ -1278,6 +1492,8 @@ async function renderCreation(req, res, next) {
 		db.sortedSetScore(CREATIONS_KEY, authorUid),
 		getGalleryItems(req.uid, settings.cid, 'new'),
 		db.getSortedSetRevRange(`cid:${settings.cid}:uid:${authorUid}:tids`, 0, 30),
+		reactions.getForCreation(tid, req.uid),
+		challenge.getCurrent(),
 	]);
 
 	// Newer / older creation, in the order of the gallery
@@ -1293,13 +1509,28 @@ async function renderCreation(req, res, next) {
 
 	const prompt = topic.bgPrompt || '';
 	const usage = USAGE[topic.bgUsage] ? topic.bgUsage : '';
-	const description = prompt ?
+
+	// What a search engine reads (22.10.2026): of 160 creations 104 have no prompt, so they had a
+	// 60-character generic description and a title "יצירה של <name>" that 20 creations of one author
+	// share, and Google listed 150 of them as "crawled, currently not indexed".
+	const plainTitle = validator.unescape(String(item.title || ''));
+	const authorName = validator.unescape(String(item.user.displayname || ''));
+	const toolName = toolLabel(topic.bgTool);
+	const styleNames = parseStyles(topic.bgStyles);
+	const pageTitle = /^יצירה של /.test(plainTitle) ? `${item.title} מס׳ ${tid}` : item.title;
+	// a long prompt is the description; a short or missing one is added to the generic sentence
+	const description = prompt.trim().length >= 80 ?
 		textExcerpt(prompt, 200) :
-		`יצירה של ${validator.unescape(String(item.user.displayname || ''))} בגלריית היצירות של בינה טופ`;
+		[
+			`${plainTitle}: יצירת AI מאת ${authorName} בגלריית היצירות של בינה טופ.`,
+			toolName && `נוצרה ב־${toolName}.`,
+			styleNames.length && `סגנון: ${styleNames.join(', ')}.`,
+			prompt.trim() && `פרומפט: ${textExcerpt(prompt, 120)}`,
+		].filter(Boolean).join(' ');
 
 	res.locals.metaTags = [
 		{ name: 'description', content: validator.escape(description) },
-		{ property: 'og:title', content: item.title },
+		{ property: 'og:title', content: pageTitle },
 		{ property: 'og:description', content: validator.escape(description) },
 		{ property: 'og:type', content: 'article' },
 		{ property: 'og:image', content: absoluteUrl(item.thumb) },
@@ -1312,9 +1543,21 @@ async function renderCreation(req, res, next) {
 		);
 	}
 	res.locals.linkTags = [{ rel: 'canonical', href: `${nconf.get('url')}/gallery/${tid}` }];
+	res.locals.postHeader = `<script type="application/ld+json">${JSON.stringify({
+		'@context': 'https://schema.org',
+		'@type': 'ImageObject',
+		name: plainTitle,
+		description,
+		contentUrl: absoluteUrl(item.image),
+		thumbnailUrl: absoluteUrl(item.thumb),
+		url: `${nconf.get('url')}/gallery/${tid}`,
+		datePublished: topic.timestampISO,
+		inLanguage: 'he',
+		author: { '@type': 'Person', name: authorName, url: `${nconf.get('url')}/user/${item.user.userslug}` },
+	}).replace(/</g, '\\u003c')}</script>`;
 
 	res.render('gallery-item', {
-		title: item.title,
+		title: pageTitle,
 		breadcrumbs: [{ text: 'גלריית יצירות', url: '/gallery' }, { text: item.title }],
 		item,
 		image: item.image,
@@ -1326,11 +1569,17 @@ async function renderCreation(req, res, next) {
 		tool: validator.escape(String(topic.bgTool || '')),
 		styles: parseStyles(topic.bgStyles).map(name => ({ name: validator.escape(name) })),
 		hasStyles: parseStyles(topic.bgStyles).length > 0,
-		prompt, // printed with text() on the client only
+		prompt, // the client prints it again with text(); the page already has it for search engines
+		promptHtml: validator.escape(prompt),
 		hasPrompt: !!prompt,
 		usage,
 		usageText: usage ? { none: 'שימוש רק באישור היוצר', personal: 'מותר לשימוש אישי', commercial: 'מותר לשימוש אישי ומסחרי' }[usage] : '',
 		usageIcon: usage ? { none: 'fa-lock', personal: 'fa-user-check', commercial: 'fa-circle-check' }[usage] : '',
+		reactions: itemReactions,
+		hasChallengeTag: !!topic.bgChallengeTitle,
+		challengeTitle: validator.escape(String(topic.bgChallengeTitle || '')),
+		challengeIsCurrent: !!(currentChallenge && currentChallenge.isVisible && topic.bgChallengeId === currentChallenge.id),
+		activeChallengeTitle: currentChallenge && currentChallenge.accepting ? validator.escape(currentChallenge.title) : '',
 		author: item.user,
 		authorScore: parseInt(score, 10) || 0,
 		authorCreations: parseInt(creations, 10) || 0,
@@ -1523,6 +1772,11 @@ async function renderProfileGallery(req, res, next) {
 	const items = await toItems(list.slice(start, start + PAGE_SIZE), req.uid, GRID_WIDTH, start);
 	const hearts = list.reduce((sum, t) => sum + Math.max(parseInt(t.votes, 10) || 0, 0), 0);
 
+	const canPost = userData.isSelf && await privileges.categories.can('topics:create', settings.cid, req.uid);
+	const willQueue = canPost && req.uid > 0 ? await needsApproval(req.uid, settings) : false;
+	const lastUsage = canPost && req.uid > 0 ? await user.getUserField(req.uid, 'binaGalleryUsage') : '';
+	const currentChallenge = canPost ? await challenge.getCurrent() : null;
+
 	res.render('account/gallery', {
 		...userData,
 		title: `יצירות בגלריה | ${userData.displayname}`,
@@ -1534,7 +1788,10 @@ async function renderProfileGallery(req, res, next) {
 		hasMore: start + PAGE_SIZE < list.length,
 		nextPage: page + 1,
 		cid: settings.cid,
-		canPost: userData.isSelf && await privileges.categories.can('topics:create', settings.cid, req.uid),
+		canPost,
+		willQueue,
+		lastUsage: USAGE[lastUsage] ? lastUsage : '',
+		activeChallengeTitle: currentChallenge && currentChallenge.accepting ? validator.escape(currentChallenge.title) : '',
 	});
 }
 

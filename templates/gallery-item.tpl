@@ -7,9 +7,10 @@
 	<div class="bgc-layout">
 		<div class="bgc-stage">
 			<div class="bgc-backdrop" aria-hidden="true"></div>
-			<a class="bgc-image" href="{image}" target="_blank" rel="noopener" title="פתיחה בגודל מלא">
+			<div class="bgc-image" title="לחיצה כפולה ללייק">
 				<img src="{item.thumb}" alt="{item.title}" {{{ if item.w }}}width="{item.w}" height="{item.h}" {{{ end }}}fetchpriority="high">
-			</a>
+				<div class="bgc-burst" aria-hidden="true"><i class="fa-solid fa-heart"></i></div>
+			</div>
 			{{{ if newer }}}
 			<a class="bgc-nav bgc-nav--newer" href="{config.relative_path}/gallery/{newer.tid}" title="היצירה הבאה: {newer.title}" aria-label="היצירה הבאה"><i class="fa-solid fa-chevron-right"></i></a>
 			{{{ end }}}
@@ -55,6 +56,23 @@
 				<a class="btn bgc-btn" href="{config.relative_path}/topic/{slug}?raw=1" title="הנושא בפורום"><i class="fa-regular fa-comments"></i> בפורום</a>
 			</div>
 
+			<div class="bgc-reactions" role="group" aria-label="תגובות אימוג׳י">
+				{{{ each reactions }}}
+				<button type="button" class="bgc-react {{{ if ./reacted }}}is-active{{{ end }}}" data-key="{./key}" title="{./label}" aria-label="{./label}" aria-pressed="{./reacted}">
+					<span class="bgc-react__emoji" aria-hidden="true">{./emoji}</span>
+					<span class="bgc-react__count" {{{ if !./count }}}hidden{{{ end }}}>{./count}</span>
+				</button>
+				{{{ end }}}
+			</div>
+
+			{{{ if hasChallengeTag }}}
+			{{{ if challengeIsCurrent }}}
+			<a class="bgc-challenge" href="{config.relative_path}/gallery?sort=challenge"><i class="fa-solid fa-trophy"></i> אתגר השבוע: {challengeTitle}</a>
+			{{{ else }}}
+			<div class="bgc-challenge"><i class="fa-solid fa-trophy"></i> אתגר שבועי: {challengeTitle}</div>
+			{{{ end }}}
+			{{{ end }}}
+
 			{{{ if usage }}}
 			<div class="bgc-usage" data-usage="{usage}"><i class="fa-solid {usageIcon}"></i> {usageText}</div>
 			{{{ end }}}
@@ -78,14 +96,14 @@
 					<h2 class="bgc-h2">פרומפט</h2>
 					<button type="button" class="btn btn-sm bgc-btn bgc-copy"><i class="fa-regular fa-copy"></i> העתקה</button>
 				</div>
-				<pre class="bgc-prompt__text" dir="auto"></pre>
+				<pre class="bgc-prompt__text" dir="auto">{promptHtml}</pre>
 				<button type="button" class="bgc-prompt__more" hidden>הצגת כל הפרומפט <i class="fa-solid fa-chevron-down"></i></button>
 			</section>
 			{{{ end }}}
 
 			<section class="bgc-comments" id="comments">
 				<h2 class="bgc-h2">תגובות <span class="bgc-comments__count">{commentCount}</span></h2>
-				<ul class="bgc-comments__list"></ul>
+				<ul class="bgc-comments__list">{{{ each comments }}}<li class="bgc-comment" data-pid="{./pid}"><strong>{./user.displayname}</strong> {./content}</li>{{{ end }}}</ul>
 				{{{ if canReply }}}
 				<form class="bgc-reply">
 					<textarea class="form-control" rows="2" maxlength="5000" placeholder="כתבו תגובה על היצירה..." aria-label="תגובה"></textarea>

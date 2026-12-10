@@ -24,6 +24,8 @@ define('forum/gallery', ['api', 'alerts', 'helpers'], function (api, alerts, hel
 				cid: parseInt(btn.attr('data-cid'), 10),
 				willQueue: btn.attr('data-will-queue') === 'true',
 				lastUsage: btn.attr('data-last-usage') || '',
+				activeChallenge: btn.attr('data-challenge') || '',
+				forChallenge: btn.attr('data-for-challenge') === 'true',
 			});
 		});
 
@@ -79,11 +81,66 @@ define('forum/gallery', ['api', 'alerts', 'helpers'], function (api, alerts, hel
 		masonry.init(root.find('.bg-grid'));
 		initSorts(root.find('.bg-sorts'));
 
+		// Back from a creation page: the pages that were loaded and the scroll position come back (topic 315);
+		// a fresh visit to the gallery starts at page 1.
+		restoreState(root);
+
 		$(window).one('action:ajaxify.start', () => {
-			closeLightbox();
+			saveState(root);
+			dropLightboxHistory();
+			closeLightbox(true);
 			masonry.destroy();
 		});
 	};
+
+	// core's popstate handler loads the page again and replaces history.state, so the state is kept in
+	// sessionStorage; it is used only when the page was reached with the back/forward button
+	let lastPopState = 0;
+	window.addEventListener('popstate', () => {
+		lastPopState = Date.now();
+	}, true);
+	const STATE_KEY = 'binaGalleryState';
+
+	function saveState(root) {
+		try {
+			const btn = root.find('.bg-load-more');
+			// pages loaded so far; 9999 when the "load more" button is gone (everything is loaded)
+			const pages = btn.length ? parseInt(btn.attr('data-next'), 10) - 1 : 9999;
+			window.sessionStorage.setItem(STATE_KEY, JSON.stringify({
+				url: window.location.pathname + window.location.search,
+				pages,
+				scroll: Math.round(window.scrollY),
+			}));
+		} catch (e) { /* storage may be unavailable */ }
+	}
+
+	async function restoreState(root) {
+		let st = null;
+		try {
+			st = JSON.parse(window.sessionStorage.getItem(STATE_KEY));
+			window.sessionStorage.removeItem(STATE_KEY);
+		} catch (e) { /* none */ }
+		if (!st || st.url !== window.location.pathname + window.location.search ||
+			Date.now() - lastPopState > 6000 || !(st.pages > 1) || !(st.scroll >= 0)) {
+			return;
+		}
+		for (let i = 0; i < 40; i += 1) {
+			const btn = root.find('.bg-load-more');
+			if (!btn.length || parseInt(btn.attr('data-next'), 10) - 1 >= st.pages) {
+				break;
+			}
+			await loadMore.call(btn[0]); // eslint-disable-line no-await-in-loop
+		}
+		// core scrolls to the top when the page change ends; the position is set after that (twice, the
+		// grid is laid out by script)
+		const scroll = () => window.scrollTo(0, st.scroll);
+		if ($('#content').hasClass('ajaxifying')) {
+			$(window).one('action:ajaxify.end', () => setTimeout(scroll, 80));
+		} else {
+			requestAnimationFrame(scroll);
+		}
+		setTimeout(scroll, 600);
+	}
 
 	// Cards in their real order (the order of the list), not the order of the columns:
 	// "creation of the day" first, then the grid by data-index. Used by the lightbox and its keys.
@@ -246,6 +303,7 @@ define('forum/gallery', ['api', 'alerts', 'helpers'], function (api, alerts, hel
 			'data-tid': item.tid,
 			'data-pid': item.pid,
 			'data-image': item.image,
+			'data-large': item.large || '',
 			'data-title': decode(item.title),
 			'data-votes': item.votes,
 			'data-upvoted': item.upvoted,
@@ -264,6 +322,16 @@ define('forum/gallery', ['api', 'alerts', 'helpers'], function (api, alerts, hel
 		img.appendTo(a);
 		$('<span class="bg-card__like" role="button" tabindex="0" aria-label="אהבתי"><i class="fa-heart"></i></span>').appendTo(a);
 		renderCardLike(a);
+		if (item.usage && USAGE_SHOWN[item.usage]) {
+			const u = USAGE_SHOWN[item.usage];
+			$('<span class="bg-card__usage"></span>')
+				.attr({ 'data-usage': item.usage, title: u.text, 'aria-label': u.text })
+				.append($('<i></i>').addClass(`fa-solid ${u.icon}`))
+				.appendTo(a);
+		}
+		if (item.challengeMedal) {
+			$('<span class="bg-card__medal" title="מקום מוביל באתגר השבוע"></span>').text(item.challengeMedal).appendTo(a);
+		}
 		const overlay = $('<div class="bg-card__overlay"></div>').appendTo(a);
 		$('<div class="bg-card__title"></div>').html(item.title).appendTo(overlay);
 		const meta = $('<div class="bg-card__meta"></div>').appendTo(overlay);
@@ -286,8 +354,45 @@ define('forum/gallery', ['api', 'alerts', 'helpers'], function (api, alerts, hel
 
 	/* ------------------------------------------------------- lightbox */
 
+	// The back button closes the picture instead of leaving the gallery (topic 315). An entry with the
+	// same address is pushed when the picture opens; core's popstate handler would navigate to that
+	// address again (reloading the gallery), so while the picture is open, or when we close it
+	// ourselves with history.back(), our handler (capture, registered first) stops the event.
+	let historyPushed = false;
+	let swallowPop = false;
+
+	function onPopState(e) {
+		if (lightbox || swallowPop) {
+			e.stopImmediatePropagation();
+			swallowPop = false;
+			historyPushed = false;
+			window.removeEventListener('popstate', onPopState, true);
+			if (lightbox) {
+				closeLightbox(true);
+			}
+		}
+	}
+
+	function pushLightboxHistory() {
+		if (historyPushed) {
+			return;
+		}
+		const url = location.pathname.slice(config.relative_path.length + 1) + location.search;
+		window.history.pushState({ url, binaLightbox: true }, '');
+		historyPushed = true;
+		window.addEventListener('popstate', onPopState, true);
+	}
+
+	// leaving the page (a link inside the picture, the menu): no history.back(), the new page has its own entry
+	function dropLightboxHistory() {
+		historyPushed = false;
+		swallowPop = false;
+		window.removeEventListener('popstate', onPopState, true);
+	}
+
 	function openLightbox(cards, index) {
-		closeLightbox();
+		closeLightbox(true);
+		pushLightboxHistory();
 		lightbox = $(`
 			<div class="bg-lightbox" role="dialog" aria-modal="true" tabindex="-1">
 				<div class="bg-lb__backdrop" aria-hidden="true"></div>
@@ -312,6 +417,7 @@ define('forum/gallery', ['api', 'alerts', 'helpers'], function (api, alerts, hel
 							</div>
 						</div>
 						<div class="bg-lb__usage" hidden><i class="fa-solid"></i> <span></span></div>
+						<div class="bg-lb__reactions" role="group" aria-label="תגובות אימוג׳י"></div>
 						<div class="bg-lb__prompt" hidden>
 							<button type="button" class="btn btn-sm btn-outline-light bg-lb__copy"><i class="fa-regular fa-copy"></i> העתקה</button>
 							<pre class="bg-lb__prompt-text" dir="auto"></pre>
@@ -331,6 +437,7 @@ define('forum/gallery', ['api', 'alerts', 'helpers'], function (api, alerts, hel
 		lightbox.on('click', '.bg-lb__prev', () => show(cards, current - 1));
 		lightbox.on('click', '.bg-lb__next', () => show(cards, current + 1));
 		lightbox.on('click', '.bg-lb__like', () => toggleLike(cards.eq(current)));
+		lightbox.on('click', '.bg-lb__react', function () { toggleLightboxReaction(cards.eq(current), $(this)); });
 		lightbox.on('click', '.bg-lb__topic, .bg-lb__author', closeLightbox);
 		lightbox.on('click', '.bg-lb__prompt-toggle', function () {
 			const open = $(this).attr('aria-expanded') !== 'true';
@@ -384,7 +491,7 @@ define('forum/gallery', ['api', 'alerts', 'helpers'], function (api, alerts, hel
 		let touch = null;
 		lightbox.on('touchstart', (e) => {
 			const t = e.originalEvent.touches;
-			touch = t.length === 1 && !$(e.target).closest('.bg-lb__prompt, .bg-lb__actions').length ?
+			touch = t.length === 1 && !$(e.target).closest('.bg-lb__prompt, .bg-lb__actions, .bg-lb__reactions').length ?
 				{ x: t[0].clientX, y: t[0].clientY } : null;
 		});
 		lightbox.on('touchend', (e) => {
@@ -413,7 +520,8 @@ define('forum/gallery', ['api', 'alerts', 'helpers'], function (api, alerts, hel
 		current = index;
 		const card = cards.eq(index);
 		const d = card[0].dataset;
-		lightbox.find('.bg-lb__img').attr({ src: d.image, alt: d.title });
+		// the 1400px WebP when there is one; the original (up to 5 MB) stays behind the full size button
+		lightbox.find('.bg-lb__img').attr({ src: d.large || d.image, alt: d.title });
 		// blurred copy of the picture behind it, instead of a flat dark background (topic 360)
 		lightbox.find('.bg-lb__backdrop').css('background-image', `url(${JSON.stringify(card.find('img').attr('src') || d.image)})`);
 		lightbox.find('.bg-lb__title').text(d.title);
@@ -443,20 +551,70 @@ define('forum/gallery', ['api', 'alerts', 'helpers'], function (api, alerts, hel
 		const toggle = lightbox.find('.bg-lb__prompt-toggle');
 		const panel = lightbox.find('.bg-lb__prompt');
 		const text = lightbox.find('.bg-lb__prompt-text').text('');
+		const reactionsBox = lightbox.find('.bg-lb__reactions').empty();
 		const hasPrompt = d.hasPrompt === 'true';
 		toggle.prop('hidden', !hasPrompt);
 		if (!hasPrompt) {
 			panel.prop('hidden', true);
 			lightbox.removeClass('bg-lb--prompt');
 			toggle.attr('aria-expanded', 'false').removeClass('active');
-			return;
 		}
 		const tid = d.tid;
 		loadDetails(tid).then((data) => {
-			if (lightbox && current >= 0 && card[0].dataset.tid === tid && data) {
-				text.text(data.prompt || '');
+			if (lightbox && current >= 0 && cardsTidMatch(tid) && data) {
+				if (hasPrompt) {
+					text.text(data.prompt || '');
+				}
+				renderLightboxReactions(reactionsBox, data.reactions || []);
 			}
 		});
+	}
+
+	function cardsTidMatch(tid) {
+		return lightbox && lightbox.find('.bg-lb__topic').attr('href') === `${config.relative_path}/gallery/${tid}`;
+	}
+
+	function renderLightboxReactions(box, list) {
+		box.empty();
+		list.forEach((r) => {
+			const btn = $('<button type="button" class="bg-lb__react"></button>')
+				.toggleClass('is-active', !!r.reacted)
+				.attr({ 'data-key': r.key, title: r.label, 'aria-label': r.label, 'aria-pressed': String(!!r.reacted) });
+			$('<span class="bg-lb__react-emoji" aria-hidden="true"></span>').text(r.emoji).appendTo(btn);
+			$('<span class="bg-lb__react-count"></span>').text(r.count).prop('hidden', !(r.count > 0)).appendTo(btn);
+			box.append(btn);
+		});
+	}
+
+	async function toggleLightboxReaction(card, btn) {
+		if (!app.user.uid) {
+			closeLightbox();
+			return ajaxify.go('login');
+		}
+		const tid = card && card[0] && card[0].dataset.tid;
+		const key = btn.attr('data-key');
+		if (!tid || !key || btn.prop('disabled')) {
+			return;
+		}
+		btn.prop('disabled', true);
+		try {
+			const res = await api.post(`/plugins/bina-gallery/items/${tid}/react`, { key });
+			if (res && Array.isArray(res.reactions)) {
+				if (details.has(tid)) {
+					const cached = await details.get(tid);
+					if (cached) {
+						cached.reactions = res.reactions;
+					}
+				}
+				if (lightbox && cardsTidMatch(tid)) {
+					renderLightboxReactions(lightbox.find('.bg-lb__reactions'), res.reactions);
+				}
+			}
+		} catch (err) {
+			alerts.error(err);
+		} finally {
+			btn.prop('disabled', false);
+		}
 	}
 
 	async function loadDetails(tid) {
@@ -524,10 +682,15 @@ define('forum/gallery', ['api', 'alerts', 'helpers'], function (api, alerts, hel
 		}
 	}
 
-	function closeLightbox() {
+	function closeLightbox(fromPopState) {
+		const wasOpen = !!lightbox;
 		if (lightbox) {
 			lightbox.remove();
 			lightbox = null;
+		}
+		if (wasOpen && !fromPopState && historyPushed) {
+			swallowPop = true;
+			window.history.back();
 		}
 		current = -1;
 		$('body').removeClass('bg-lightbox-open');

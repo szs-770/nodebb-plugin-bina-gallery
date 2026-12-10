@@ -6,7 +6,7 @@
 		</div>
 		<div class="bg-hero__actions">
 			{{{ if canPost }}}
-			<button type="button" class="btn btn-primary bg-share" data-cid="{cid}" data-will-queue="{willQueue}" data-last-usage="{lastUsage}"><i class="fa-solid fa-plus"></i> שתפו יצירה</button>
+			<button type="button" class="btn btn-primary bg-share" data-cid="{cid}" data-will-queue="{willQueue}" data-last-usage="{lastUsage}" data-challenge="{activeChallengeTitle}"><i class="fa-solid fa-plus"></i> שתפו יצירה</button>
 			{{{ else }}}
 			{{{ if !loggedIn }}}
 			<a class="btn btn-primary" href="{config.relative_path}/login"><i class="fa-solid fa-right-to-bracket"></i> התחברו כדי לשתף</a>
@@ -16,8 +16,48 @@
 		</div>
 	</div>
 
+	{{{ if hasChallenge }}}
+	<section class="bg-challenge {{{ if challenge.isEnded }}}bg-challenge--ended{{{ end }}}">
+		<div class="bg-challenge__main">
+			<div class="bg-challenge__head">
+				<span class="bg-challenge__badge"><i class="fa-solid fa-trophy"></i> אתגר השבוע</span>
+				<span class="bg-challenge__deadline"><i class="fa-regular fa-clock"></i> {challenge.deadlineText}</span>
+				<span class="bg-challenge__count"><i class="fa-regular fa-images"></i> {challenge.entryCount} יצירות</span>
+			</div>
+			<h2 class="bg-challenge__title">{challenge.titleHtml}</h2>
+			{{{ if challenge.descriptionHtml }}}
+			<p class="bg-challenge__desc">{challenge.descriptionHtml}</p>
+			{{{ end }}}
+			<div class="bg-challenge__actions">
+				{{{ if challenge.accepting }}}
+				{{{ if canPost }}}
+				<button type="button" class="btn btn-primary btn-sm bg-share bg-challenge-submit" data-cid="{cid}" data-will-queue="{willQueue}" data-last-usage="{lastUsage}" data-challenge="{activeChallengeTitle}" data-for-challenge="true"><i class="fa-solid fa-trophy"></i> הגשת יצירה לאתגר</button>
+				{{{ else }}}
+				{{{ if !loggedIn }}}
+				<a class="btn btn-primary btn-sm" href="{config.relative_path}/login"><i class="fa-solid fa-right-to-bracket"></i> התחברו כדי להשתתף</a>
+				{{{ end }}}
+				{{{ end }}}
+				{{{ end }}}
+				{{{ if !challengeView }}}
+				<a class="btn btn-outline-secondary btn-sm" href="{config.relative_path}/gallery?sort=challenge"><i class="fa-solid fa-layer-group"></i> ליצירות האתגר</a>
+				{{{ end }}}
+			</div>
+		</div>
+		{{{ if hasChallengeWinner }}}
+		<a class="bg-challenge__winner" href="{config.relative_path}/gallery/{challengeWinner.tid}">
+			<img src="{challengeWinner.thumb}" alt="{challengeWinner.title}">
+			<div class="bg-challenge__winner-info">
+				<span class="bg-challenge__winner-label">🥇 הזוכה באתגר</span>
+				<strong class="bg-challenge__winner-title">{challengeWinner.title}</strong>
+				<span class="bg-challenge__winner-meta">{challengeWinner.user.displayname} · <i class="fa-solid fa-heart"></i> {challengeWinner.votes}</span>
+			</div>
+		</a>
+		{{{ end }}}
+	</section>
+	{{{ end }}}
+
 	{{{ if hasFeatured }}}
-	<a class="bg-featured bg-open" href="{config.relative_path}/gallery/{featured.tid}" data-tid="{featured.tid}" data-pid="{featured.pid}" data-image="{featured.image}" data-title="{featured.title}" data-votes="{featured.votes}" data-upvoted="{featured.upvoted}" data-replies="{featured.replies}" data-author="{featured.user.displayname}" data-userslug="{featured.user.userslug}" data-tool="{featured.tool}" data-styles="{featured.styles}" data-has-prompt="{featured.hasPrompt}" data-usage="{featured.usage}">
+	<a class="bg-featured bg-open" href="{config.relative_path}/gallery/{featured.tid}" data-tid="{featured.tid}" data-pid="{featured.pid}" data-image="{featured.image}" data-large="{featured.large}" data-title="{featured.title}" data-votes="{featured.votes}" data-upvoted="{featured.upvoted}" data-replies="{featured.replies}" data-author="{featured.user.displayname}" data-userslug="{featured.user.userslug}" data-tool="{featured.tool}" data-styles="{featured.styles}" data-has-prompt="{featured.hasPrompt}" data-usage="{featured.usage}">
 		<img src="{featured.thumb}" alt="{featured.title}" {{{ if featured.w }}}width="{featured.w}" height="{featured.h}" {{{ end }}}>
 		<div class="bg-featured__info">
 			<span class="bg-featured__badge"><i class="fa-solid fa-crown"></i> יצירת היום</span>
@@ -99,12 +139,17 @@
 		<i class="fa-solid fa-filter-circle-xmark"></i>
 		<p>אין יצירות שמתאימות לסינון. <a href="{config.relative_path}{clearUrl}">ניקוי הסינון</a></p>
 		{{{ else }}}
+		{{{ if emptyChallenge }}}
+		<i class="fa-solid fa-trophy"></i>
+		<p>עדיין לא הוגשו יצירות לאתגר השבוע. תהיו הראשונים להשתתף!</p>
+		{{{ else }}}
 		{{{ if emptyFollowing }}}
 		<i class="fa-solid fa-user-group"></i>
 		<p>כאן יופיעו יצירות של יוצרים שאתם עוקבים אחריהם. אפשר לעקוב אחרי יוצר מעמוד של יצירה שלו.</p>
 		{{{ else }}}
 		<i class="fa-regular fa-image"></i>
 		<p>עוד אין כאן יצירות. תהיו הראשונים לשתף!</p>
+		{{{ end }}}
 		{{{ end }}}
 		{{{ end }}}
 	</div>

@@ -31,8 +31,11 @@ define('bina-gallery-upload', ['api', 'alerts', 'bootbox'], function (api, alert
 
 	/* ----------------------------------------------------------- post content */
 
-	function buildContent({ url, alt, tool, styles, prompt, usage }) {
+	function buildContent({ url, alt, tool, styles, prompt, usage, challenge }) {
 		const lines = [`![${alt.replace(/[[\]\n]/g, ' ')}](${url})`, ''];
+		if (challenge) {
+			lines.push(`**אתגר שבועי:** ${challenge.replace(/\s*\n\s*/g, ' ')}`, '');
+		}
 		if (usage) {
 			lines.push(`**אישור שימוש:** ${usage}`, '');
 		}
@@ -69,6 +72,7 @@ define('bina-gallery-upload', ['api', 'alerts', 'bootbox'], function (api, alert
 		if (!image) {
 			return null;
 		}
+		const challenge = take(/^\*\*אתגר שבועי:\*\* ([^\n]+)\n\n/);
 		const usage = take(/^\*\*אישור שימוש:\*\* ([^\n]+)\n\n/);
 		const tool = take(/^\*\*הכלי \/ המודל:\*\* ([^\n]+)\n\n/);
 		const styles = take(/^\*\*סגנונות:\*\* ([^\n]+)\n\n/);
@@ -83,6 +87,7 @@ define('bina-gallery-upload', ['api', 'alerts', 'bootbox'], function (api, alert
 		const fields = {
 			alt: image[1],
 			url: image[2],
+			challenge: challenge ? challenge[1] : '',
 			usage: usageItem ? usageItem.key : '',
 			tool: tool ? tool[1] : '',
 			styles: styles ? styles[1].split(', ').filter(Boolean) : [],
@@ -98,7 +103,15 @@ define('bina-gallery-upload', ['api', 'alerts', 'bootbox'], function (api, alert
 	//          { edit: { pid, title, image, fields } } to edit one (fields from parseContent)
 	Upload.open = function (options) {
 		const edit = options.edit || null;
-		const initial = edit ? edit.fields : { tool: '', styles: [], prompt: '', usage: options.lastUsage || '' };
+		const activeChallenge = String(options.activeChallenge || '').trim();
+		const initial = edit ? edit.fields : {
+			tool: '',
+			styles: [],
+			prompt: '',
+			usage: options.lastUsage || '',
+			challenge: options.forChallenge && activeChallenge ? activeChallenge : '',
+		};
+		const challengeChoice = edit ? (initial.challenge || activeChallenge) : activeChallenge;
 		let file = null;
 		let previewUrl = null;
 		const maxKb = parseInt(config.maximumFileSize, 10) || 0;
@@ -132,6 +145,11 @@ define('bina-gallery-upload', ['api', 'alerts', 'bootbox'], function (api, alert
 					<label class="form-label" for="bg-upload-prompt">הפרומפט <span class="text-secondary fw-normal">(לא חובה)</span></label>
 					<textarea class="form-control" id="bg-upload-prompt" name="prompt" rows="4" maxlength="10000" dir="auto"></textarea>
 				</div>
+				${challengeChoice ? `
+				<label class="bg-upload__challenge mb-3">
+					<input type="checkbox" class="form-check-input" name="joinChallenge">
+					<span><i class="fa-solid fa-trophy"></i> <b>הגשה לאתגר השבועי:</b> <span class="bg-upload__challenge-name"></span></span>
+				</label>` : ''}
 				<fieldset class="bg-upload__usage">
 					<legend class="form-label">אישור שימוש בתמונה</legend>
 					<div class="bg-upload__usage-options" role="radiogroup">
@@ -160,6 +178,10 @@ define('bina-gallery-upload', ['api', 'alerts', 'bootbox'], function (api, alert
 		form.find('[name="prompt"]').val(initial.prompt);
 		if (initial.usage) {
 			form.find(`[name="usage"][value="${initial.usage}"]`).prop('checked', true);
+		}
+		if (challengeChoice) {
+			form.find('.bg-upload__challenge-name').text(challengeChoice);
+			form.find('[name="joinChallenge"]').prop('checked', !!initial.challenge);
 		}
 
 		const drop = form.find('.bg-upload__drop');
@@ -283,6 +305,7 @@ define('bina-gallery-upload', ['api', 'alerts', 'bootbox'], function (api, alert
 					styles: styles.find('[aria-pressed="true"]').toArray().map(b => $(b).text()),
 					prompt: String(form.find('[name="prompt"]').val() || '').trim(),
 					usage: (USAGE.find(u => u.key === usage) || USAGE[0]).text,
+					challenge: challengeChoice && form.find('[name="joinChallenge"]').is(':checked') ? challengeChoice : '',
 				});
 
 				if (edit) {
@@ -318,7 +341,7 @@ define('bina-gallery-upload', ['api', 'alerts', 'bootbox'], function (api, alert
 
 	// Edit a creation: the gallery window when the post is in the gallery's own format, otherwise
 	// the regular composer (nothing that was written in the post may be lost).
-	Upload.edit = async function ({ pid, title, image }) {
+	Upload.edit = async function ({ pid, title, image, activeChallenge }) {
 		let raw = '';
 		try {
 			({ content: raw } = await api.get(`/posts/${pid}/raw`));
@@ -336,7 +359,7 @@ define('bina-gallery-upload', ['api', 'alerts', 'bootbox'], function (api, alert
 			});
 			return hooks.fire('action:composer.post.edit', { pid });
 		}
-		Upload.open({ edit: { pid, title, image, fields } });
+		Upload.open({ edit: { pid, title, image, fields }, activeChallenge });
 	};
 
 	async function uploadImage(f) {
