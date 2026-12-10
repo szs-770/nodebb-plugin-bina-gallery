@@ -53,6 +53,7 @@ const FEATURED_WIDTH = 1400;        // "creation of the day" banner
 const THUMB_WIDTHS = [GRID_WIDTH, FEATURED_WIDTH];
 const THUMBS_SET = tid => `bina-gallery:thumbs:${tid}`;   // set: thumbnail file names made for a topic
 const THUMBS_INDEXED_KEY = 'bina-gallery:thumbs:indexed';
+const REMIXES_KEY = tid => `bina-gallery:remixes:${tid}`; // sorted set: remix tids created from this tid
 
 const SORTS = [
 	{ key: 'new', label: 'חדשות' },
@@ -443,6 +444,10 @@ plugin.onTopicPurge = async (hookData) => {
 			if (topic.bgChallengeId) {
 				await challenge.unregisterEntry(topic.tid, topic.bgChallengeId);
 			}
+			if (topic.bgRemixTid) {
+				await db.sortedSetRemove(REMIXES_KEY(topic.bgRemixTid), String(topic.tid));
+			}
+			await db.delete(REMIXES_KEY(topic.tid));
 		}
 	} catch (err) {
 		winston.error(`${LOG} ${err.stack}`);
@@ -498,6 +503,7 @@ const LABELS = {
 	'אישור שימוש': 'usage',
 	'שימוש': 'usage',
 	'אתגר שבועי': 'challenge',
+	'מבוסס על': 'remix',
 };
 
 // Usage permission the creator chose for the picture (topic 333). The post holds the Hebrew text;
@@ -526,7 +532,7 @@ const LABEL_RE = new RegExp(`\\*\\*\\s*(${Object.keys(LABELS).map(l => l.replace
 const FENCED_RE = /^[ \t]*\n?[ \t]*(`{3,}|~{3,})[^\n]*\n([\s\S]*?)\n?[ \t]*\1[ \t]*(?:\n|$)/;
 
 function parseCreation(content) {
-	const out = { tool: '', styles: [], prompt: '', usage: '', challenge: '' };
+	const out = { tool: '', styles: [], prompt: '', usage: '', challenge: '', remixTid: 0 };
 	if (typeof content !== 'string') {
 		return out;
 	}
@@ -564,6 +570,11 @@ function parseCreation(content) {
 			out.usage = usageKey(value);
 		} else if (mark.key === 'challenge') {
 			out.challenge = value.split('\n')[0].trim().slice(0, 120);
+		} else if (mark.key === 'remix') {
+			const rm = /\/gallery\/(\d+)/.exec(value);
+			if (rm) {
+				out.remixTid = parseInt(rm[1], 10) || 0;
+			}
 		} else if (mark.key === 'styles') {
 			out.styles = value.split('\n')[0].split(/[,،]/)
 				.map(st => st.trim().slice(0, MAX_STYLE))
@@ -582,7 +593,7 @@ function parseCreation(content) {
 
 async function syncFields(tid) {
 	const { cid } = await getSettings();
-	const topic = await topics.getTopicFields(tid, ['cid', 'mainPid', 'timestamp', 'bgChallengeId']);
+	const topic = await topics.getTopicFields(tid, ['cid', 'mainPid', 'timestamp', 'bgChallengeId', 'bgRemixTid']);
 	if (!cid || !topic || parseInt(topic.cid, 10) !== cid || !topic.mainPid) {
 		return;
 	}
@@ -609,6 +620,28 @@ async function syncFields(tid) {
 			await challenge.unregisterEntry(tid, topic.bgChallengeId);
 		}
 		remove.push('bgChallengeId', 'bgChallengeTitle');
+	}
+	const oldRemix = parseInt(topic.bgRemixTid, 10) || 0;
+	const newRemix = fields.remixTid > 0 && fields.remixTid !== parseInt(tid, 10) ? fields.remixTid : 0;
+	if (newRemix) {
+		const srcCid = parseInt(await topics.getTopicField(newRemix, 'cid'), 10);
+		if (srcCid === cid) {
+			set.bgRemixTid = newRemix;
+			await db.sortedSetAdd(REMIXES_KEY(newRemix), parseInt(topic.timestamp, 10) || Date.now(), String(tid));
+			if (oldRemix && oldRemix !== newRemix) {
+				await db.sortedSetRemove(REMIXES_KEY(oldRemix), String(tid));
+			}
+		} else {
+			if (oldRemix) {
+				await db.sortedSetRemove(REMIXES_KEY(oldRemix), String(tid));
+			}
+			remove.push('bgRemixTid');
+		}
+	} else {
+		if (oldRemix) {
+			await db.sortedSetRemove(REMIXES_KEY(oldRemix), String(tid));
+		}
+		remove.push('bgRemixTid');
 	}
 	if (Object.keys(set).length) {
 		await db.setObject(`topic:${tid}`, set);
@@ -1481,11 +1514,12 @@ async function renderCreation(req, res, next) {
 
 	const authorUid = parseInt(topic.uid, 10);
 	const [
-		[item], comments, canReply, editState, isFollowing, score, creations, list, otherTids, itemReactions, currentChallenge,
+		[item], comments, canReply, canPost, editState, isFollowing, score, creations, list, otherTids, itemReactions, currentChallenge, rawRemixTids,
 	] = await Promise.all([
 		toItems([topic], req.uid, FEATURED_WIDTH),
 		getComments(tid, req.uid),
 		privileges.topics.can('topics:reply', tid, req.uid),
+		privileges.categories.can('topics:create', settings.cid, req.uid),
 		req.uid > 0 ? privileges.posts.canEdit(topic.mainPid, req.uid) : { flag: false },
 		req.uid > 0 && req.uid !== authorUid ? user.isFollowing(req.uid, authorUid) : false,
 		db.sortedSetScore(SCORES_KEY, authorUid),
@@ -1494,7 +1528,37 @@ async function renderCreation(req, res, next) {
 		db.getSortedSetRevRange(`cid:${settings.cid}:uid:${authorUid}:tids`, 0, 30),
 		reactions.getForCreation(tid, req.uid),
 		challenge.getCurrent(),
+		db.getSortedSetRevRange(REMIXES_KEY(tid), 0, 23),
 	]);
+
+	// Source creation if this creation is a "My Version" remix
+	let remixSource = null;
+	const srcTid = parseInt(topic.bgRemixTid, 10) || 0;
+	if (srcTid > 0 && srcTid !== tid && await privileges.topics.can('topics:read', srcTid, req.uid)) {
+		const [srcTopic] = await topics.getTopicsByTids([srcTid], req.uid);
+		if (srcTopic && !srcTopic.deleted && parseInt(srcTopic.cid, 10) === settings.cid && srcTopic.thumbs && srcTopic.thumbs.length) {
+			const [srcItem] = await toItems([srcTopic], req.uid, GRID_WIDTH);
+			remixSource = {
+				tid: srcItem.tid,
+				title: srcItem.title,
+				thumb: srcItem.thumb,
+				author: srcItem.user.displayname,
+			};
+		}
+	}
+
+	// Community remixes ("גרסאות נוספות") created from this creation
+	let remixItems = [];
+	if (rawRemixTids && rawRemixTids.length) {
+		const allowedRemixTids = await privileges.topics.filterTids('topics:read', rawRemixTids, req.uid);
+		const remixTopics = (await topics.getTopicsByTids(allowedRemixTids, req.uid))
+			.filter(t => t && !t.deleted && !t.pinned && parseInt(t.cid, 10) === settings.cid && t.thumbs && t.thumbs.length)
+			.slice(0, 12);
+		remixItems = await toItems(remixTopics, req.uid, GRID_WIDTH);
+	}
+
+	const willQueue = canPost && req.uid > 0 ? await needsApproval(req.uid, settings) : false;
+	const lastUsageRaw = canPost && req.uid > 0 ? await user.getUserField(req.uid, 'binaGalleryUsage') : '';
 
 	// Newer / older creation, in the order of the gallery
 	const position = list.findIndex(t => String(t.tid) === String(tid));
@@ -1580,6 +1644,15 @@ async function renderCreation(req, res, next) {
 		challengeTitle: validator.escape(String(topic.bgChallengeTitle || '')),
 		challengeIsCurrent: !!(currentChallenge && currentChallenge.isVisible && topic.bgChallengeId === currentChallenge.id),
 		activeChallengeTitle: currentChallenge && currentChallenge.accepting ? validator.escape(currentChallenge.title) : '',
+		remixSource,
+		hasRemixSource: !!remixSource,
+		remixes: remixItems,
+		hasRemixes: remixItems.length > 0,
+		remixCount: remixItems.length,
+		canPost,
+		willQueue,
+		lastUsage: USAGE[lastUsageRaw] ? lastUsageRaw : '',
+		rawStyles: parseStyles(topic.bgStyles),
 		author: item.user,
 		authorScore: parseInt(score, 10) || 0,
 		authorCreations: parseInt(creations, 10) || 0,

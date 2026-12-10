@@ -31,8 +31,12 @@ define('bina-gallery-upload', ['api', 'alerts', 'bootbox'], function (api, alert
 
 	/* ----------------------------------------------------------- post content */
 
-	function buildContent({ url, alt, tool, styles, prompt, usage, challenge }) {
+	function buildContent({ url, alt, tool, styles, prompt, usage, challenge, remix }) {
 		const lines = [`![${alt.replace(/[[\]\n]/g, ' ')}](${url})`, ''];
+		if (remix && remix.tid) {
+			const safeTitle = String(remix.title || `יצירה #${remix.tid}`).replace(/[[\]\n]/g, ' ').trim();
+			lines.push(`**מבוסס על:** [${safeTitle}](${config.relative_path || ''}/gallery/${remix.tid})`, '');
+		}
 		if (challenge) {
 			lines.push(`**אתגר שבועי:** ${challenge.replace(/\s*\n\s*/g, ' ')}`, '');
 		}
@@ -72,6 +76,7 @@ define('bina-gallery-upload', ['api', 'alerts', 'bootbox'], function (api, alert
 		if (!image) {
 			return null;
 		}
+		const remix = take(/^\*\*מבוסס על:\*\* \[([^\]\n]+)\]\((?:[^\s)]*)\/gallery\/(\d+)\)\n\n/);
 		const challenge = take(/^\*\*אתגר שבועי:\*\* ([^\n]+)\n\n/);
 		const usage = take(/^\*\*אישור שימוש:\*\* ([^\n]+)\n\n/);
 		const tool = take(/^\*\*הכלי \/ המודל:\*\* ([^\n]+)\n\n/);
@@ -87,6 +92,7 @@ define('bina-gallery-upload', ['api', 'alerts', 'bootbox'], function (api, alert
 		const fields = {
 			alt: image[1],
 			url: image[2],
+			remix: remix ? { title: remix[1], tid: parseInt(remix[2], 10) } : null,
 			challenge: challenge ? challenge[1] : '',
 			usage: usageItem ? usageItem.key : '',
 			tool: tool ? tool[1] : '',
@@ -103,13 +109,15 @@ define('bina-gallery-upload', ['api', 'alerts', 'bootbox'], function (api, alert
 	//          { edit: { pid, title, image, fields } } to edit one (fields from parseContent)
 	Upload.open = function (options) {
 		const edit = options.edit || null;
+		const remix = !edit && options.remix && options.remix.tid ? options.remix : null;
 		const activeChallenge = String(options.activeChallenge || '').trim();
 		const initial = edit ? edit.fields : {
 			tool: '',
-			styles: [],
-			prompt: '',
+			styles: remix && Array.isArray(remix.styles) ? remix.styles.slice(0, MAX_STYLES) : [],
+			prompt: remix ? String(remix.prompt || '') : '',
 			usage: options.lastUsage || '',
 			challenge: options.forChallenge && activeChallenge ? activeChallenge : '',
+			remix: remix ? { tid: remix.tid, title: remix.title } : null,
 		};
 		const challengeChoice = edit ? (initial.challenge || activeChallenge) : activeChallenge;
 		let file = null;
@@ -118,6 +126,15 @@ define('bina-gallery-upload', ['api', 'alerts', 'bootbox'], function (api, alert
 
 		const form = $(`
 			<form class="bg-upload" novalidate>
+				${remix ? `
+				<div class="bg-upload__remix mb-3">
+					<img class="bg-upload__remix-thumb" alt="">
+					<div class="bg-upload__remix-text">
+						<span class="bg-upload__remix-label"><i class="fa-solid fa-wand-magic-sparkles"></i> גרסה שלי ליצירה</span>
+						<strong class="bg-upload__remix-title"></strong>
+						<small class="bg-upload__remix-author"></small>
+					</div>
+				</div>` : ''}
 				<label class="bg-upload__drop" tabindex="0">
 					<input type="file" class="bg-upload__file" accept="${IMAGE_TYPES.join(',')}" hidden>
 					<span class="bg-upload__empty">
@@ -183,6 +200,11 @@ define('bina-gallery-upload', ['api', 'alerts', 'bootbox'], function (api, alert
 			form.find('.bg-upload__challenge-name').text(challengeChoice);
 			form.find('[name="joinChallenge"]').prop('checked', !!initial.challenge);
 		}
+		if (remix) {
+			form.find('.bg-upload__remix-thumb').attr({ src: remix.thumb || '', alt: remix.title || '' }).prop('hidden', !remix.thumb);
+			form.find('.bg-upload__remix-title').text(remix.title || '');
+			form.find('.bg-upload__remix-author').text(remix.author ? `מאת ${remix.author}` : '');
+		}
 
 		const drop = form.find('.bg-upload__drop');
 		const input = form.find('.bg-upload__file');
@@ -194,7 +216,8 @@ define('bina-gallery-upload', ['api', 'alerts', 'bootbox'], function (api, alert
 		}
 
 		const dialog = bootbox.dialog({
-			title: edit ? '<i class="fa-solid fa-pen"></i> עריכת יצירה' : '<i class="fa-solid fa-images"></i> שיתוף יצירה',
+			title: edit ? '<i class="fa-solid fa-pen"></i> עריכת יצירה' :
+				(remix ? '<i class="fa-solid fa-wand-magic-sparkles"></i> גרסה שלי ליצירה' : '<i class="fa-solid fa-images"></i> שיתוף יצירה'),
 			message: form,
 			className: 'bg-upload-dialog',
 			size: 'large',
@@ -306,6 +329,7 @@ define('bina-gallery-upload', ['api', 'alerts', 'bootbox'], function (api, alert
 					prompt: String(form.find('[name="prompt"]').val() || '').trim(),
 					usage: (USAGE.find(u => u.key === usage) || USAGE[0]).text,
 					challenge: challengeChoice && form.find('[name="joinChallenge"]').is(':checked') ? challengeChoice : '',
+					remix: initial.remix || null,
 				});
 
 				if (edit) {

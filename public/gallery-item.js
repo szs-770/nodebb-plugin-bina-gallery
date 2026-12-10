@@ -68,6 +68,25 @@ define('forum/gallery-item', ['api', 'alerts', 'helpers'], function (api, alerts
 			const [upload] = await app.require(['bina-gallery-upload']);
 			upload.edit({ pid: data.pid, title: data.title, image: data.image, activeChallenge: data.activeChallengeTitle || '' });
 		});
+		// "My version" (remix): opens the upload window pre-filled with this creation's prompt & styles
+		root.on('click', '.bgc-remix', async function () {
+			const btn = $(this);
+			const [upload] = await app.require(['bina-gallery-upload']);
+			upload.open({
+				cid: parseInt(btn.attr('data-cid'), 10),
+				willQueue: btn.attr('data-will-queue') === 'true',
+				lastUsage: btn.attr('data-last-usage') || '',
+				activeChallenge: btn.attr('data-challenge') || '',
+				remix: {
+					tid: parseInt(data.tid, 10),
+					title: root.find('.bgc-title').text().trim(),
+					author: root.find('.bgc-author__name').text().trim(),
+					thumb: root.find('.bgc-image img').attr('src') || '',
+					prompt: data.prompt || '',
+					styles: Array.isArray(data.rawStyles) ? data.rawStyles : [],
+				},
+			});
+		});
 		root.on('click', '.bgc-prompt__more', function () {
 			root.find('.bgc-prompt').addClass('is-open');
 			$(this).prop('hidden', true);

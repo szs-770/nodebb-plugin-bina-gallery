@@ -50,6 +50,9 @@
 				</button>
 				<button type="button" class="btn bgc-btn bgc-copy-link"><i class="fa-solid fa-link"></i> העתקת קישור</button>
 				<a class="btn bgc-btn" href="{image}" target="_blank" rel="noopener"><i class="fa-solid fa-expand"></i> גודל מלא</a>
+				{{{ if canPost }}}
+				<button type="button" class="btn bgc-btn bgc-remix" data-cid="{cid}" data-will-queue="{willQueue}" data-last-usage="{lastUsage}" data-challenge="{activeChallengeTitle}"><i class="fa-solid fa-wand-magic-sparkles"></i> גרסה שלי</button>
+				{{{ end }}}
 				{{{ if canEdit }}}
 				<button type="button" class="btn bgc-btn bgc-edit"><i class="fa-solid fa-pen"></i> עריכה</button>
 				{{{ end }}}
@@ -71,6 +74,17 @@
 			{{{ else }}}
 			<div class="bgc-challenge"><i class="fa-solid fa-trophy"></i> אתגר שבועי: {challengeTitle}</div>
 			{{{ end }}}
+			{{{ end }}}
+
+			{{{ if hasRemixSource }}}
+			<a class="bgc-remix-source" href="{config.relative_path}/gallery/{remixSource.tid}">
+				<img src="{remixSource.thumb}" alt="{remixSource.title}">
+				<div class="bgc-remix-source__text">
+					<span class="bgc-remix-source__label"><i class="fa-solid fa-wand-magic-sparkles"></i> מבוסס על היצירה</span>
+					<strong>{remixSource.title}</strong>
+					<small>מאת {remixSource.author}</small>
+				</div>
+			</a>
 			{{{ end }}}
 
 			{{{ if usage }}}
@@ -117,6 +131,22 @@
 			</section>
 		</aside>
 	</div>
+
+	{{{ if hasRemixes }}}
+	<section class="bgc-more bgc-remixes">
+		<div class="bgc-more__head">
+			<h2 class="bgc-h2"><i class="fa-solid fa-wand-magic-sparkles"></i> גרסאות נוספות של הקהילה ({remixCount})</h2>
+		</div>
+		<div class="bgc-more__grid">
+			{{{ each remixes }}}
+			<a class="bgc-more__item" href="{config.relative_path}/gallery/{./tid}" title="{./title}">
+				<img src="{./thumb}" alt="{./title}" loading="lazy" decoding="async">
+				<span class="bgc-more__title">{./title} · {./user.displayname}</span>
+			</a>
+			{{{ end }}}
+		</div>
+	</section>
+	{{{ end }}}
 
 	{{{ if hasMore }}}
 	<section class="bgc-more">
