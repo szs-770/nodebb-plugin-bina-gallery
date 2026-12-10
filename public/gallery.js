@@ -11,7 +11,9 @@ define('forum/gallery', ['api', 'alerts', 'helpers'], function (api, alerts, hel
 
 	let lightbox = null;
 	let current = -1;
-	const details = new Map(); // tid -> { tool, styles, prompt } loaded for the lightbox
+	let loadSeq = 0;
+	const preloaded = new Set();
+	const details = new Map(); // tid -> { tool, styles, prompt, reactions } loaded for the lightbox
 
 	Gallery.init = function () {
 		const root = $('.bina-gallery');
@@ -396,13 +398,21 @@ define('forum/gallery', ['api', 'alerts', 'helpers'], function (api, alerts, hel
 		lightbox = $(`
 			<div class="bg-lightbox" role="dialog" aria-modal="true" tabindex="-1">
 				<div class="bg-lb__backdrop" aria-hidden="true"></div>
-				<i class="fa-solid fa-heart bg-lb__burst" aria-hidden="true"></i>
-				<button type="button" class="bg-lb__close" aria-label="סגירה"><i class="fa-solid fa-xmark"></i></button>
-				<button type="button" class="bg-lb__nav bg-lb__prev" aria-label="הקודמת"><i class="fa-solid fa-chevron-right"></i></button>
-				<button type="button" class="bg-lb__nav bg-lb__next" aria-label="הבאה"><i class="fa-solid fa-chevron-left"></i></button>
-				<figure class="bg-lb__figure">
-					<img class="bg-lb__img" alt="">
-					<figcaption class="bg-lb__caption">
+				<div class="bg-lb__topbar">
+					<span class="bg-lb__counter" aria-live="polite"></span>
+					<button type="button" class="bg-lb__close" aria-label="סגירה"><i class="fa-solid fa-xmark"></i></button>
+				</div>
+				<div class="bg-lb__stage">
+					<button type="button" class="bg-lb__nav bg-lb__prev" aria-label="הקודמת"><i class="fa-solid fa-chevron-right"></i></button>
+					<div class="bg-lb__media">
+						<img class="bg-lb__img" alt="" draggable="false">
+						<div class="bg-lb__spinner" hidden aria-hidden="true"><i class="fa-solid fa-spinner fa-spin"></i></div>
+					</div>
+					<button type="button" class="bg-lb__nav bg-lb__next" aria-label="הבאה"><i class="fa-solid fa-chevron-left"></i></button>
+					<i class="fa-solid fa-heart bg-lb__burst" aria-hidden="true"></i>
+				</div>
+				<figcaption class="bg-lb__caption">
+					<div class="bg-lb__caption-inner">
 						<div class="bg-lb__title"></div>
 						<div class="bg-lb__row">
 							<div class="bg-lb__who">
@@ -422,20 +432,27 @@ define('forum/gallery', ['api', 'alerts', 'helpers'], function (api, alerts, hel
 							<button type="button" class="btn btn-sm btn-outline-light bg-lb__copy"><i class="fa-regular fa-copy"></i> העתקה</button>
 							<pre class="bg-lb__prompt-text" dir="auto"></pre>
 						</div>
-					</figcaption>
-				</figure>
+					</div>
+				</figcaption>
 			</div>
 		`).appendTo('body');
 		$('body').addClass('bg-lightbox-open');
+		requestAnimationFrame(() => lightbox && lightbox.addClass('is-open'));
 
 		lightbox.on('click', function (e) {
-			if (e.target === this || $(e.target).is('.bg-lb__figure')) {
+			if (e.target === this || $(e.target).is('.bg-lb__stage, .bg-lb__media')) {
 				closeLightbox();
 			}
 		});
 		lightbox.on('click', '.bg-lb__close', closeLightbox);
-		lightbox.on('click', '.bg-lb__prev', () => show(cards, current - 1));
-		lightbox.on('click', '.bg-lb__next', () => show(cards, current + 1));
+		lightbox.on('click', '.bg-lb__prev', (e) => {
+			e.stopPropagation();
+			show(cards, current - 1, -1);
+		});
+		lightbox.on('click', '.bg-lb__next', (e) => {
+			e.stopPropagation();
+			show(cards, current + 1, 1);
+		});
 		lightbox.on('click', '.bg-lb__like', () => toggleLike(cards.eq(current)));
 		lightbox.on('click', '.bg-lb__react', function () { toggleLightboxReaction(cards.eq(current), $(this)); });
 		lightbox.on('click', '.bg-lb__topic, .bg-lb__author', closeLightbox);
@@ -450,15 +467,16 @@ define('forum/gallery', ['api', 'alerts', 'helpers'], function (api, alerts, hel
 			if (e.key === 'Escape') {
 				closeLightbox();
 			} else if (e.key === 'ArrowLeft') {
-				show(cards, current + 1); // RTL: left is "next"
+				show(cards, current + 1, 1); // RTL: left is "next"
 			} else if (e.key === 'ArrowRight') {
-				show(cards, current - 1);
+				show(cards, current - 1, -1);
 			}
 		});
 
 		// Double-click (mouse) or double-tap (touch) on the picture likes it (topic 360). It only adds a
 		// like, never removes one, so a double tap cannot undo a like by accident.
 		let lastTap = 0;
+		let touchMoved = false;
 		const likeByGesture = () => {
 			const card = cards.eq(current);
 			const burst = lightbox.find('.bg-lb__burst').removeClass('is-on');
@@ -473,7 +491,7 @@ define('forum/gallery', ['api', 'alerts', 'helpers'], function (api, alerts, hel
 			likeByGesture();
 		});
 		lightbox.on('touchend', '.bg-lb__img', (e) => {
-			if (e.originalEvent.changedTouches.length !== 1 || e.originalEvent.touches.length) {
+			if (touchMoved || e.originalEvent.changedTouches.length !== 1 || e.originalEvent.touches.length) {
 				return;
 			}
 			const now = Date.now();
@@ -486,44 +504,145 @@ define('forum/gallery', ['api', 'alerts', 'helpers'], function (api, alerts, hel
 			}
 		});
 
-		// Touch: swipe sideways to move between creations, swipe down to close.
-		// RTL: the next creation is on the left, so a swipe to the right brings it in.
+		// Live interactive touch swipe: follows the finger smoothly in real time.
+		// RTL: next creation is to the left, so dragging right (dx > 0) pulls in the next image.
+		const media = lightbox.find('.bg-lb__media');
+		const backdrop = lightbox.find('.bg-lb__backdrop');
 		let touch = null;
 		lightbox.on('touchstart', (e) => {
 			const t = e.originalEvent.touches;
-			touch = t.length === 1 && !$(e.target).closest('.bg-lb__prompt, .bg-lb__actions, .bg-lb__reactions').length ?
-				{ x: t[0].clientX, y: t[0].clientY } : null;
+			touchMoved = false;
+			touch = t.length === 1 && !$(e.target).closest('.bg-lb__prompt, .bg-lb__actions, .bg-lb__reactions, .bg-lb__nav, .bg-lb__close').length ?
+				{ x: t[0].clientX, y: t[0].clientY, time: Date.now(), axis: '' } : null;
+			if (touch) {
+				media.addClass('is-dragging');
+			}
 		});
-		lightbox.on('touchend', (e) => {
-			const t = e.originalEvent.changedTouches;
-			if (!touch || !t.length) {
+		lightbox.on('touchmove', (e) => {
+			if (!touch || e.originalEvent.touches.length !== 1) {
 				return;
 			}
-			const dx = t[0].clientX - touch.x;
-			const dy = t[0].clientY - touch.y;
-			touch = null;
-			if (Math.abs(dx) > 50 && Math.abs(dx) > Math.abs(dy) * 1.5) {
-				show(cards, current + (dx > 0 ? 1 : -1));
-			} else if (dy > 90 && dy > Math.abs(dx) * 1.5) {
-				closeLightbox();
+			const t = e.originalEvent.touches[0];
+			const dx = t.clientX - touch.x;
+			const dy = t.clientY - touch.y;
+			if (!touch.axis && (Math.abs(dx) > 10 || Math.abs(dy) > 10)) {
+				touch.axis = Math.abs(dx) >= Math.abs(dy) ? 'x' : 'y';
+				touchMoved = true;
+			}
+			if (touch.axis === 'x') {
+				e.preventDefault();
+				const atEdge = (dx > 0 && current >= cards.length - 1) || (dx < 0 && current <= 0);
+				const offset = atEdge ? dx * 0.25 : dx;
+				media.css('transform', `translate3d(${offset}px, 0, 0)`);
+			} else if (touch.axis === 'y' && dy > 0) {
+				e.preventDefault();
+				const scale = 1 - Math.min(dy / 900, 0.16);
+				media.css('transform', `translate3d(0, ${dy}px, 0) scale(${scale})`);
+				backdrop.css('opacity', Math.max(0.25, 1 - (dy / 450)));
 			}
 		});
+		lightbox.on('touchend touchcancel', (e) => {
+			if (!touch) {
+				return;
+			}
+			const t = e.originalEvent.changedTouches[0];
+			const dx = t ? t.clientX - touch.x : 0;
+			const dy = t ? t.clientY - touch.y : 0;
+			const elapsed = Math.max(1, Date.now() - touch.time);
+			const axis = touch.axis;
+			touch = null;
+			media.removeClass('is-dragging');
+			backdrop.css('opacity', '');
 
-		show(cards, index);
+			if (axis === 'x') {
+				const fast = Math.abs(dx) / elapsed > 0.45 && Math.abs(dx) > 25;
+				const dir = dx > 0 ? 1 : -1;
+				const nextIdx = current + dir;
+				if ((Math.abs(dx) > 55 || fast) && nextIdx >= 0 && nextIdx < cards.length) {
+					media.css('transform', '');
+					show(cards, nextIdx, dir);
+					return;
+				}
+			} else if (axis === 'y' && dy > 95) {
+				closeLightbox();
+				return;
+			}
+			media.css('transform', '');
+		});
+
+		show(cards, index, 0);
 		lightbox.trigger('focus');
 	}
 
-	function show(cards, index) {
+	function preloadCard(card) {
+		if (!card || !card.length) {
+			return;
+		}
+		const d = card[0].dataset;
+		const src = d.large || d.image;
+		if (src && !preloaded.has(src)) {
+			preloaded.add(src);
+			const img = new Image();
+			img.src = src;
+		}
+	}
+
+	function show(cards, index, dir) {
 		if (!lightbox || index < 0 || index >= cards.length) {
 			return;
 		}
+		const prevIndex = current;
 		current = index;
 		const card = cards.eq(index);
 		const d = card[0].dataset;
-		// the 1400px WebP when there is one; the original (up to 5 MB) stays behind the full size button
-		lightbox.find('.bg-lb__img').attr({ src: d.large || d.image, alt: d.title });
+		const thumbSrc = card.find('img').attr('src') || d.image;
+		const hdSrc = d.large || d.image;
+		const imgEl = lightbox.find('.bg-lb__img');
+		const media = lightbox.find('.bg-lb__media');
+		const spinner = lightbox.find('.bg-lb__spinner').prop('hidden', true);
+
+		// Smooth directional slide-in when switching between images
+		const direction = dir || (prevIndex >= 0 ? (index > prevIndex ? 1 : -1) : 0);
+		media.removeClass('is-enter-next is-enter-prev');
+		if (direction !== 0) {
+			void media[0].offsetWidth;
+			media.addClass(direction > 0 ? 'is-enter-next' : 'is-enter-prev');
+		}
+
+		// Show cached grid thumbnail immediately (0ms), then cross-swap to HD once decoded
+		const seq = ++loadSeq;
+		imgEl.attr({ src: preloaded.has(hdSrc) ? hdSrc : thumbSrc, alt: d.title });
+		if (hdSrc && hdSrc !== thumbSrc && !preloaded.has(hdSrc)) {
+			const spinTimer = setTimeout(() => {
+				if (lightbox && loadSeq === seq) {
+					spinner.prop('hidden', false);
+				}
+			}, 200);
+			const loader = new Image();
+			loader.onload = () => {
+				clearTimeout(spinTimer);
+				preloaded.add(hdSrc);
+				if (lightbox && loadSeq === seq) {
+					imgEl.attr('src', hdSrc);
+					spinner.prop('hidden', true);
+				}
+			};
+			loader.onerror = () => {
+				clearTimeout(spinTimer);
+				if (lightbox && loadSeq === seq) {
+					spinner.prop('hidden', true);
+				}
+			};
+			loader.src = hdSrc;
+		}
+
+		// Preload adjacent creations in the background for instant swiping
+		preloadCard(cards.eq(index + 1));
+		preloadCard(cards.eq(index - 1));
+
 		// blurred copy of the picture behind it, instead of a flat dark background (topic 360)
-		lightbox.find('.bg-lb__backdrop').css('background-image', `url(${JSON.stringify(card.find('img').attr('src') || d.image)})`);
+		lightbox.find('.bg-lb__backdrop').css('background-image', `url(${JSON.stringify(thumbSrc)})`);
+		lightbox.find('.bg-lb__counter').text(`${index + 1} / ${cards.length}`);
 		lightbox.find('.bg-lb__title').text(d.title);
 		lightbox.find('.bg-lb__author').text(d.author).attr('href', `${config.relative_path}/user/${d.userslug}`);
 		lightbox.find('.bg-lb__topic').attr('href', card.attr('href'));
